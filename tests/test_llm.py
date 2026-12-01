@@ -17,6 +17,7 @@ from accessai.pipeline import apply_llm_narration
 
 
 def test_resolve_llm_settings_returns_none_when_unconfigured(monkeypatch):
+    monkeypatch.setattr("accessai.llm._load_dotenv", lambda *a, **kw: None)
     for var in ("GROQ_API_KEY", "GEMINI_API_KEY", "OPENAI_API_KEY", "OLLAMA_BASE_URL", "OLLAMA_MODEL"):
         monkeypatch.delenv(var, raising=False)
     assert resolve_llm_settings("auto") is None
@@ -34,6 +35,13 @@ def test_resolve_llm_settings_prefers_env_and_explicit_key(monkeypatch):
     assert explicit is not None
     assert explicit.provider == "gemini"
     assert explicit.model == "gemini-2.5-pro"
+
+    inferred_gemini = resolve_llm_settings("auto", api_key="AIza_auto_test")
+    assert inferred_gemini is not None
+    assert inferred_gemini.provider == "gemini"
+    inferred_groq = resolve_llm_settings("auto", api_key="gsk_auto_test")
+    assert inferred_groq is not None
+    assert inferred_groq.provider == "groq"
 
 
 def test_build_evidence_context_includes_detections_ocr_and_relations(make_record):

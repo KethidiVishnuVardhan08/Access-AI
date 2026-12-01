@@ -10,9 +10,11 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
+from pathlib import Path
 
 import requests
 
+from .config import ROOT
 from .evidence import AuditRecord, QAEntry
 
 PROVIDER_DEFAULTS: dict[str, dict[str, str]] = {
@@ -72,6 +74,32 @@ class LLMSettings:
     timeout: float = 20.0
 
 
+def _load_dotenv(env_path: Path = ROOT / ".env") -> None:
+    """Load simple KEY=VALUE entries from .env without overriding real env vars."""
+    if not env_path.is_file():
+        return
+    for raw in env_path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip().strip('"').strip("'")
+        if key and value:
+            os.environ.setdefault(key, value)
+
+
+def _infer_provider_from_key(api_key: str) -> str | None:
+    key = api_key.strip()
+    if key.startswith("gsk_"):
+        return "groq"
+    if key.startswith("AIza"):
+        return "gemini"
+    if key.startswith("sk-"):
+        return "openai"
+    return None
+
+
 def resolve_llm_settings(
     provider: str = "auto",
     api_key: str = "",
@@ -79,22 +107,27 @@ def resolve_llm_settings(
     base_url: str = "",
     timeout: float = 20.0,
 ) -> LLMSettings | None:
-    """Resolve provider, credentials, and endpoint from explicit args or environment."""
+    """Resolve provider, credentials, and endpoint from explicit args, .env, or environment."""
+    _load_dotenv()
     choice = (provider or "auto").strip().lower()
     if choice == "none":
         return None
 
     if choice == "auto":
-        for candidate in ("groq", "gemini", "openai"):
-            env_name = PROVIDER_DEFAULTS[candidate]["env_key"]
-            if os.environ.get(env_name, "").strip():
-                choice = candidate
-                break
+        inferred = _infer_provider_from_key(api_key) if api_key.strip() else None
+        if inferred:
+            choice = inferred
         else:
-            if os.environ.get("OLLAMA_BASE_URL", "").strip() or os.environ.get("OLLAMA_MODEL", "").strip():
-                choice = "ollama"
+            for candidate in ("groq", "gemini", "openai"):
+                env_name = PROVIDER_DEFAULTS[candidate]["env_key"]
+                if os.environ.get(env_name, "").strip():
+                    choice = candidate
+                    break
             else:
-                return None
+                if os.environ.get("OLLAMA_BASE_URL", "").strip() or os.environ.get("OLLAMA_MODEL", "").strip():
+                    choice = "ollama"
+                else:
+                    return None
 
     if choice not in PROVIDER_DEFAULTS:
         return None
