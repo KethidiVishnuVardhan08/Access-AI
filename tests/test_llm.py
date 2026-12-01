@@ -39,6 +39,9 @@ def test_resolve_llm_settings_prefers_env_and_explicit_key(monkeypatch):
     inferred_gemini = resolve_llm_settings("auto", api_key="AIza_auto_test")
     assert inferred_gemini is not None
     assert inferred_gemini.provider == "gemini"
+    inferred_gemini_aq = resolve_llm_settings("auto", api_key="AQ.auto_test")
+    assert inferred_gemini_aq is not None
+    assert inferred_gemini_aq.provider == "gemini"
     inferred_groq = resolve_llm_settings("auto", api_key="gsk_auto_test")
     assert inferred_groq is not None
     assert inferred_groq.provider == "groq"

@@ -93,7 +93,7 @@ def _infer_provider_from_key(api_key: str) -> str | None:
     key = api_key.strip()
     if key.startswith("gsk_"):
         return "groq"
-    if key.startswith("AIza"):
+    if key.startswith(("AIza", "AQ.")):
         return "gemini"
     if key.startswith("sk-"):
         return "openai"
@@ -236,24 +236,35 @@ class LLMReasoner:
 
     def _call_gemini(self, system_prompt: str, user_prompt: str) -> str:
         assert self.settings is not None
-        url = f"{self.settings.base_url}/models/{self.settings.model}:generateContent"
+        urls = [f"{self.settings.base_url}/models/{self.settings.model}:generateContent"]
+        if (
+            self.settings.api_key.startswith("AQ.")
+            and self.settings.base_url == PROVIDER_DEFAULTS["gemini"]["base_url"]
+        ):
+            urls.insert(
+                0,
+                f"https://aiplatform.googleapis.com/v1beta1/publishers/google/models/{self.settings.model}:generateContent",
+            )
         params = {"key": self.settings.api_key}
         payload = {
             "systemInstruction": {"parts": [{"text": system_prompt}]},
             "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
             "generationConfig": {"temperature": 0.2, "maxOutputTokens": 300},
         }
-        try:
-            resp = requests.post(url, params=params, json=payload, timeout=self.settings.timeout)
-            resp.raise_for_status()
-            data = resp.json()
-            parts = data["candidates"][0]["content"]["parts"]
-            text = "".join(p.get("text", "") for p in parts).strip()
-        except Exception as exc:  # noqa: BLE001
-            raise LLMError(f"gemini request failed: {exc}") from exc
-        if not text:
-            raise LLMError("gemini returned an empty response.")
-        return text
+        last_exc: Exception | None = None
+        for url in urls:
+            try:
+                resp = requests.post(url, params=params, json=payload, timeout=self.settings.timeout)
+                resp.raise_for_status()
+                data = resp.json()
+                parts = data["candidates"][0]["content"]["parts"]
+                text = "".join(p.get("text", "") for p in parts).strip()
+                if text:
+                    return text
+                last_exc = LLMError("gemini returned an empty response.")
+            except Exception as exc:  # noqa: BLE001
+                last_exc = exc
+        raise LLMError(f"gemini request failed: {last_exc}") from last_exc
 
     def describe(self, record: AuditRecord) -> str:
         """Generate a natural, evidence-grounded scene narration."""

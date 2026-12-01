@@ -186,3 +186,23 @@ def test_records_past_retention_are_purged(store, make_record):
     store.save(record)
     store.purge_expired()
     assert store.list_records() == []
+
+
+def test_offline_tts_falls_back_to_espeak_cli(monkeypatch):
+    import subprocess
+    from pathlib import Path
+    from accessai import tts
+
+    def fake_run(cmd, **kwargs):
+        if "-m" in cmd and "accessai.tts" in cmd:
+            raise subprocess.CalledProcessError(1, cmd, stderr="SetVoiceByName failed for voice: gmw/en")
+        out_path = Path(cmd[cmd.index("-w") + 1])
+        out_path.write_bytes(b"RIFFdemo")
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(tts.subprocess, "run", fake_run)
+    monkeypatch.setattr(tts.shutil, "which", lambda name: "/usr/bin/espeak" if name == "espeak" else None)
+
+    audio, mime = tts.synthesize_offline("hello world", 170)
+    assert audio == b"RIFFdemo"
+    assert mime == "audio/wav"

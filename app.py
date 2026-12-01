@@ -10,7 +10,6 @@ import hashlib
 import html
 import json
 
-import pandas as pd
 import streamlit as st
 
 from accessai.agent import Agent
@@ -156,6 +155,10 @@ def inject_styles(dark: bool, large_text: bool) -> None:
         .stButton > button[kind="primary"] {{ background:linear-gradient(135deg,#7135E8,#9B5CF6); color:#fff; border:0; }}
         .stTextInput input, .stSelectbox div[data-baseweb="select"] > div, .stTextArea textarea {{ background:var(--surface); color:var(--text); border-color:var(--border); }}
         .small-note {{ color:var(--muted); font-size:.78rem; }}
+        .accessai-table-wrap {{ overflow-x:auto; }}
+        .accessai-table {{ width:100%; border-collapse:collapse; font-size:.88rem; margin:.25rem 0; }}
+        .accessai-table th {{ text-align:left; padding:.55rem .7rem; border-bottom:2px solid var(--border); color:var(--muted); font-weight:700; background:var(--surface-soft); }}
+        .accessai-table td {{ padding:.5rem .7rem; border-bottom:1px solid var(--border); color:var(--text); vertical-align:top; }}
         @media (max-width: 800px) {{ .block-container {{ padding:1rem; }} .page-title {{ font-size:1.55rem; }} }}
         </style>
         """,
@@ -212,8 +215,30 @@ def speak(text: str, engine: str, rate: int) -> tuple[bytes, str] | None:
     try:
         return synthesize_online(text) if engine == "online" else synthesize_offline(text, rate)
     except SpeechError as exc:
-        st.error(f"Speech is unavailable, but the text above is complete. {exc}")
+        if engine == "offline":
+            try:
+                return synthesize_online(text)
+            except SpeechError:
+                pass
+        st.warning(f"Speech is unavailable, but the text above is complete. {exc}")
         return None
+
+
+def render_table(rows: list[dict], columns: list[str] | None = None) -> None:
+    """Render a semantic HTML table without relying on Streamlit's DataFrame JS chunk."""
+    if not rows:
+        return
+    cols = columns or list(rows[0].keys())
+    head = "".join(f"<th>{html.escape(str(col))}</th>" for col in cols)
+    body = "".join(
+        "<tr>" + "".join(f"<td>{html.escape(str(row.get(col, '')))}</td>" for col in cols) + "</tr>"
+        for row in rows
+    )
+    st.markdown(
+        f'<div class="accessai-table-wrap"><table class="accessai-table">'
+        f"<thead><tr>{head}</tr></thead><tbody>{body}</tbody></table></div>",
+        unsafe_allow_html=True,
+    )
 
 
 def persist(record, image_bytes: bytes | None, settings: dict) -> None:
@@ -325,7 +350,7 @@ def render_evidence(record, prepared=None) -> None:
     with right:
         st.markdown('<div class="card"><div class="section-title">Detected objects</div>', unsafe_allow_html=True)
         if record.detections:
-            st.dataframe(pd.DataFrame([{"Object": d.label, "Confidence": d.confidence, "Region": d.region, "Box": d.bbox} for d in record.detections]), hide_index=True, use_container_width=True)
+            render_table([{"Object": d.label, "Confidence": f"{d.confidence:.2f}", "Region": d.region, "Box": d.bbox} for d in record.detections])
         else:
             st.write("No objects were detected.")
         st.markdown("</div>", unsafe_allow_html=True)
@@ -334,7 +359,7 @@ def render_evidence(record, prepared=None) -> None:
         st.markdown("</div>", unsafe_allow_html=True)
     st.markdown('<div class="card"><div class="section-title">Claim-to-evidence mapping</div>', unsafe_allow_html=True)
     if record.claims:
-        st.dataframe(pd.DataFrame([{"Claim": c.text, "Result": STATUS_LABELS.get(c.status, c.status), "Evidence": ", ".join(c.evidence_ids) or "None", "Explanation": c.explanation} for c in record.claims]), hide_index=True, use_container_width=True)
+        render_table([{"Claim": c.text, "Result": STATUS_LABELS.get(c.status, c.status), "Evidence": ", ".join(c.evidence_ids) or "None", "Explanation": c.explanation} for c in record.claims])
     else:
         st.write("No claims could be checked.")
     st.markdown("</div>", unsafe_allow_html=True)
@@ -422,13 +447,20 @@ def page_live_assist(settings: dict) -> None:
     c1, c2, c3 = st.columns(3)
     with c1:
         st.markdown("**Detected objects**")
-        st.dataframe(pd.DataFrame([{"Object": d.label, "Confidence": d.confidence} for d in record.detections]), hide_index=True, use_container_width=True)
+        if record.detections:
+            render_table([{"Object": d.label, "Confidence": f"{d.confidence:.2f}"} for d in record.detections])
+        else:
+            st.write("None detected")
     with c2:
         st.markdown("**Extracted text**")
         st.write(", ".join(t.text for t in record.text_items) or "None")
     with c3:
         st.markdown("**Spatial relationships**")
-        for relation in record.relations: st.write(relation.description)
+        if record.relations:
+            for relation in record.relations:
+                st.write(relation.description)
+        else:
+            st.write("None detected")
     render_pipeline(record)
 
 
@@ -443,12 +475,14 @@ def page_history() -> None:
         st.info("No audit records are saved. Enable saving in Settings before analysing an image.")
         return
     filtered = [row for row in records if not query or query.lower() in row["response"].lower()]
-    st.dataframe(pd.DataFrame(filtered)[["record_id", "timestamp", "consistency", "response"]], hide_index=True, use_container_width=True)
     if filtered:
+        render_table(filtered, ["record_id", "timestamp", "consistency", "response"])
         choice = st.selectbox("Open a saved analysis", [row["record_id"] for row in filtered])
         selected = load_store().get(choice)
         if selected:
             st.json(selected, expanded=False)
+    else:
+        st.info("No saved records match your search.")
     if st.button("Delete all saved records"):
         load_store().delete_all()
         st.rerun()
@@ -478,7 +512,7 @@ def page_agents() -> None:
                 st.markdown(f'<div class="card"><div class="section-title">{name}</div><div class="muted">{description}</div><p class="success">● {status}</p></div>', unsafe_allow_html=True)
     render_pipeline(record)
     if record:
-        st.dataframe(pd.DataFrame([{"Agent": name, "Time": f"{record.timings_ms.get(key, 0):.1f} ms"} for name, key in [("Object detection", "detection"), ("Captioning", "caption"), ("OCR", "ocr"), ("Claim checking", "claim_check")]]), hide_index=True, use_container_width=True)
+        render_table([{"Agent": name, "Time": f"{record.timings_ms.get(key, 0):.1f} ms"} for name, key in [("Object detection", "detection"), ("Captioning", "caption"), ("OCR", "ocr"), ("Claim checking", "claim_check"), ("LLM reasoning", "llm")] if key in record.timings_ms])
     else:
         st.info("Processing metrics appear after an analysis. Hardware metrics are not exposed by the current backend.")
 

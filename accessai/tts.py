@@ -8,6 +8,7 @@ driver is unreliable on Streamlit's worker threads.
 from __future__ import annotations
 
 import io
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -18,10 +19,30 @@ class SpeechError(RuntimeError):
     pass
 
 
+def _synthesize_espeak(text: str, out: Path, rate: int) -> bool:
+    """Fallback to espeak-ng/espeak CLI on Linux when pyttsx3's voice setup fails."""
+    binary = shutil.which("espeak-ng") or shutil.which("espeak")
+    if not binary:
+        return False
+    try:
+        subprocess.run(
+            [binary, "-v", "en", "-s", str(rate), "-w", str(out), "--stdin"],
+            input=text,
+            encoding="utf-8",
+            capture_output=True,
+            timeout=120,
+            check=True,
+        )
+    except subprocess.SubprocessError:
+        return False
+    return out.exists() and out.stat().st_size > 0
+
+
 def synthesize_offline(text: str, rate: int = 170) -> tuple[bytes, str]:
-    """Offline speech with pyttsx3. Returns (audio bytes, MIME type)."""
+    """Offline speech with pyttsx3 (and espeak fallback on Linux). Returns (audio bytes, MIME type)."""
     with tempfile.TemporaryDirectory() as tmp:
         out = Path(tmp) / "speech.wav"
+        pyttsx3_error = ""
         try:
             subprocess.run(
                 [sys.executable, "-m", "accessai.tts", str(out), str(rate)],
@@ -29,11 +50,17 @@ def synthesize_offline(text: str, rate: int = 170) -> tuple[bytes, str]:
                 cwd=Path(__file__).resolve().parent.parent,
             )
         except subprocess.SubprocessError as exc:
-            detail = getattr(exc, "stderr", "") or str(exc)
-            raise SpeechError(f"Offline speech failed: {detail.strip()[-300:]}") from exc
-        if not out.exists() or out.stat().st_size == 0:
-            raise SpeechError("Offline speech produced no audio.")
-        return out.read_bytes(), "audio/wav"
+            pyttsx3_error = getattr(exc, "stderr", "") or str(exc)
+
+        if out.exists() and out.stat().st_size > 0:
+            return out.read_bytes(), "audio/wav"
+
+        if _synthesize_espeak(text, out, rate):
+            return out.read_bytes(), "audio/wav"
+
+        if pyttsx3_error:
+            raise SpeechError(f"Offline speech failed: {pyttsx3_error.strip()[-300:]}")
+        raise SpeechError("Offline speech produced no audio.")
 
 
 def synthesize_online(text: str) -> tuple[bytes, str]:
