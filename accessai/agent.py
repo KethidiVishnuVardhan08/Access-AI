@@ -13,6 +13,7 @@ from typing import Callable
 from .claims import extract_and_check
 from .config import DEFAULT_CONFIG, Config
 from .evidence import AuditRecord, Detection, QAEntry
+from .llm import LLMError, LLMReasoner
 from .response import build_response, count_phrase, join_list, pluralize, region_phrase, summarize_detections
 from .vocabulary import TERM_TO_CLASSES, find_term
 
@@ -58,16 +59,39 @@ class Agent:
         record: AuditRecord,
         vqa_fn: Callable[[str], str] | None = None,
         config: Config = DEFAULT_CONFIG,
+        llm: LLMReasoner | None = None,
     ):
         self.record = record
         self.vqa_fn = vqa_fn
         self.config = config
+        self.llm = llm
 
     def ask(self, question: str) -> QAEntry:
         route = route_question(question)
+        if route not in ("safety", "medical", "distance") and self.llm and self.llm.is_available:
+            entry = self._ask_llm(question, route)
+            if entry is not None:
+                self.record.qa.append(entry)
+                return entry
         entry = getattr(self, f"_{route}")(question)
         self.record.qa.append(entry)
         return entry
+
+    def _ask_llm(self, question: str, route: str) -> QAEntry | None:
+        vqa_hint = None
+        if route == "vqa" and self.vqa_fn is not None:
+            try:
+                vqa_hint = self.vqa_fn(question)
+            except Exception:  # noqa: BLE001
+                vqa_hint = None
+        try:
+            answer = self.llm.answer_question(
+                self.record, question, vqa_hint=vqa_hint, history=self.record.qa
+            )
+        except LLMError:
+            return None
+        ids = [d.id for d in self.record.detections] + [t.id for t in self.record.text_items]
+        return self._entry(question, answer, "llm", ids, grounded=(vqa_hint is None))
 
     # --- helpers ---
 

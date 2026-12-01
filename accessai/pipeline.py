@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from .claims import consistency_score, extract_and_check
 from .config import DEFAULT_CONFIG, Config
 from .evidence import AuditRecord
+from .llm import LLMError, LLMReasoner
 from .models import ImageCaptioner, ObjectDetector, QuestionAnswerer, SmallItemDetector, TextReader, select_device
 from .preprocessing import PreparedImage, prepare_image
 from .response import build_response
@@ -112,3 +113,28 @@ class AccessAIPipeline:
         if any(c.status == "not_confirmed" for c in record.claims):
             flags.append("unconfirmed_claims")
         return flags
+
+
+def apply_llm_narration(
+    record: AuditRecord, llm: LLMReasoner, config: Config = DEFAULT_CONFIG
+) -> str | None:
+    """Enhance ``record.response`` with an evidence-grounded LLM narration and re-audit claims.
+
+    Returns ``None`` on success or an error message if the LLM call failed.
+    """
+    if not llm.is_available or llm.settings is None:
+        return "LLM provider is not configured."
+    start = time.perf_counter()
+    try:
+        narration = llm.describe(record)
+    except LLMError as exc:
+        return str(exc)
+    record.timings_ms["llm"] = round((time.perf_counter() - start) * 1000, 1)
+    record.models["llm"] = f"{llm.settings.provider}:{llm.settings.model}"
+    record.response = narration
+    if "detection" not in record.module_errors:
+        record.claims = extract_and_check(narration, record.detections, record.text_items, config)
+        record.consistency = consistency_score(record.claims)
+        if any(c.status == "not_confirmed" for c in record.claims) and "unconfirmed_claims" not in record.uncertainty_flags:
+            record.uncertainty_flags.append("unconfirmed_claims")
+    return None

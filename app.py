@@ -16,7 +16,8 @@ import streamlit as st
 from accessai.agent import Agent
 from accessai.audit import AuditStore
 from accessai.config import DEFAULT_CONFIG
-from accessai.pipeline import AccessAIPipeline
+from accessai.llm import PROVIDER_DEFAULTS, LLMReasoner, resolve_llm_settings
+from accessai.pipeline import AccessAIPipeline, apply_llm_narration
 from accessai.preprocessing import InvalidImageError, draw_boxes
 from accessai.tts import SpeechError, synthesize_offline, synthesize_online
 
@@ -169,11 +170,42 @@ def settings_state() -> dict:
     defaults = {
         "engine": "offline", "rate": 170, "autoplay": True, "save_audit": False,
         "save_image": False, "large_text": False, "high_contrast": False,
-        "volume": 80, "repeat": False,
+        "volume": 80, "repeat": False, "llm_provider": "auto", "llm_api_key": "",
+        "llm_model": "", "llm_narration": True, "llm_qa": True,
     }
     for key, value in defaults.items():
         st.session_state.setdefault(key, value)
     return {key: st.session_state[key] for key in defaults}
+
+
+def _secret_key(env_name: str) -> str:
+    if not env_name:
+        return ""
+    try:
+        return str(st.secrets.get(env_name, "")).strip()
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def get_llm_reasoner(settings: dict) -> LLMReasoner:
+    provider = settings.get("llm_provider", "auto")
+    api_key = settings.get("llm_api_key", "")
+    if not api_key:
+        if provider == "auto":
+            for candidate in ("groq", "gemini", "openai"):
+                secret = _secret_key(PROVIDER_DEFAULTS[candidate]["env_key"])
+                if secret:
+                    provider = candidate
+                    api_key = secret
+                    break
+        elif provider in PROVIDER_DEFAULTS:
+            api_key = _secret_key(PROVIDER_DEFAULTS[provider]["env_key"])
+    resolved = resolve_llm_settings(
+        provider=provider,
+        api_key=api_key,
+        model=settings.get("llm_model", ""),
+    )
+    return LLMReasoner(resolved)
 
 
 def speak(text: str, engine: str, rate: int) -> tuple[bytes, str] | None:
@@ -221,6 +253,13 @@ def run_analysis(data: bytes, settings: dict) -> None:
             st.session_state.input_error = str(exc)
             return
     st.session_state.pop("input_error", None)
+    llm_error = None
+    if settings.get("llm_narration", True):
+        llm = get_llm_reasoner(settings)
+        if llm.is_available:
+            llm_error = apply_llm_narration(record, llm, DEFAULT_CONFIG)
+    if llm_error:
+        st.warning(f"LLM narration unavailable ({llm_error}); using local evidence summary.")
     st.session_state.prepared, st.session_state.record = prepared, record
     st.session_state.audio = speak(record.response, settings["engine"], settings["rate"])
     st.session_state.fresh_audio = "description"
@@ -326,7 +365,13 @@ def page_overview(settings: dict) -> None:
         st.info("Upload or capture an image from Live Assist to begin.")
     st.markdown("</div>", unsafe_allow_html=True)
     render_pipeline(record)
-    st.markdown('<div class="card"><div class="section-title">System status</div><span class="success">● Ready</span>  Local pipeline available; models load when first used.</div>', unsafe_allow_html=True)
+    llm = get_llm_reasoner(settings)
+    llm_note = (
+        f"LLM Grounded Mode active ({html.escape(llm.settings.provider)}: {html.escape(llm.settings.model)})."
+        if llm.is_available and llm.settings
+        else "Local pipeline only (configure an API key in Settings to enable LLM narration & Q&A)."
+    )
+    st.markdown(f'<div class="card"><div class="section-title">System status</div><span class="success">● Ready</span>  {llm_note}</div>', unsafe_allow_html=True)
 
 
 def page_live_assist(settings: dict) -> None:
@@ -358,7 +403,8 @@ def page_live_assist(settings: dict) -> None:
             asked = st.form_submit_button("Ask", type="primary")
         if asked and question.strip():
             vqa_fn = (lambda q: load_pipeline().vqa.answer(prepared.pil, q)) if prepared is not None else None
-            entry = Agent(record, vqa_fn=vqa_fn).ask(question.strip())
+            llm = get_llm_reasoner(settings) if settings.get("llm_qa", True) else None
+            entry = Agent(record, vqa_fn=vqa_fn, llm=llm).ask(question.strip())
             st.session_state.qa_audio = speak(entry.answer, settings["engine"], settings["rate"])
             st.session_state.fresh_audio = "qa"
             persist(record, None, settings)
@@ -367,6 +413,11 @@ def page_live_assist(settings: dict) -> None:
             st.write(latest.answer)
             st.caption(f"Route: {latest.route} · {'Grounded' if latest.grounded else 'Unverified'}")
             render_audio("qa", st.session_state.get("qa_audio"), settings)
+            if len(record.qa) > 1:
+                with st.expander(f"Previous questions ({len(record.qa) - 1})"):
+                    for prev in reversed(record.qa[:-1]):
+                        st.markdown(f"**Q:** {prev.question}\n\n**A:** {prev.answer}")
+                        st.caption(f"Route: {prev.route} · {'Grounded' if prev.grounded else 'Unverified'}")
         st.markdown("</div>", unsafe_allow_html=True)
     c1, c2, c3 = st.columns(3)
     with c1:
@@ -418,7 +469,7 @@ def page_evidence(settings: dict) -> None:
 def page_agents() -> None:
     st.markdown('<div class="page-title">Model Agents</div><div class="page-description">Transparent view of the local pipeline components.</div>', unsafe_allow_html=True)
     record = st.session_state.get("record")
-    agents = [("Orchestrator", "Coordinates the analysis pipeline"), ("Preprocessing", "Normalises and validates images"), ("YOLO object detection", "Detects supported objects"), ("BLIP captioning", "Generates a scene caption"), ("OCR", "Extracts visible text"), ("Spatial analysis", "Derives 2D image relationships"), ("Evidence aggregation", "Checks claims against outputs"), ("Response generation", "Builds the accessible response"), ("Text-to-speech", "Speaks the response when requested")]
+    agents = [("Orchestrator", "Coordinates the analysis pipeline"), ("Preprocessing", "Normalises and validates images"), ("YOLO object detection", "Detects supported objects"), ("BLIP captioning", "Generates a scene caption"), ("OCR", "Extracts visible text"), ("Spatial analysis", "Derives 2D image relationships"), ("Evidence aggregation", "Checks claims against outputs"), ("LLM grounded reasoner", "Narrates and answers Q&A strictly from evidence"), ("Text-to-speech", "Speaks the response when requested")]
     for row in range(0, len(agents), 3):
         cols = st.columns(3)
         for col, (name, description) in zip(cols, agents[row:row+3]):
@@ -447,8 +498,22 @@ def page_settings() -> None:
     st.toggle("Also save images", key="save_image", disabled=not st.session_state.save_audit)
     st.session_state.volume = st.slider("Audio volume", 0, 100, st.session_state.volume)
     st.caption(f"Saved records are purged after {DEFAULT_CONFIG.retention_days} days. Images require separate consent.")
+    st.divider()
+    st.markdown('<div class="section-title">LLM & Grounded Reasoning</div>', unsafe_allow_html=True)
+    providers = ["auto", "groq", "gemini", "openai", "ollama", "none"]
+    current_provider = st.session_state.get("llm_provider", "auto")
+    st.selectbox("LLM provider", providers, index=providers.index(current_provider) if current_provider in providers else 0, key="llm_provider")
+    st.text_input("API key (session only, never saved to disk)", type="password", key="llm_api_key")
+    st.text_input("Model override (optional)", key="llm_model", placeholder="Uses provider default if blank")
+    st.toggle("Use LLM for natural scene narration", key="llm_narration")
+    st.toggle("Use LLM for grounded Q&A", key="llm_qa")
+    llm_preview = get_llm_reasoner(settings_state())
+    if llm_preview.is_available and llm_preview.settings:
+        st.success(f"LLM active: {llm_preview.settings.provider} ({llm_preview.settings.model})")
+    else:
+        st.info("No LLM key active — running with local vision models and deterministic rules only.")
     if st.button("Reset to defaults"):
-        for key in ("engine", "rate", "autoplay", "save_audit", "save_image", "large_text", "high_contrast", "volume", "repeat"):
+        for key in ("engine", "rate", "autoplay", "save_audit", "save_image", "large_text", "high_contrast", "volume", "repeat", "llm_provider", "llm_api_key", "llm_model", "llm_narration", "llm_qa"):
             st.session_state.pop(key, None)
         st.rerun()
 
